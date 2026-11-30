@@ -1,0 +1,2 @@
+# Keep every file byte for byte as committed (LF line ends; the build output depends only on the bytes).
+* -text
