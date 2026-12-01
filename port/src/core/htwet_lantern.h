@@ -34,7 +34,7 @@
 #define HTL_EBOOT_BASE 0x800000000ull
 #define HTL_GPA_RVA 0x11d0960u /* bb-probe.exe 0.9.43 (sha256 a1ade72c...): KERNEL32 GetProcAddress IAT slot (information only) */
 
-enum { HTL_HOST_NONE = 0, HTL_HOST_SHADPS4 = 1, HTL_HOST_LANTERN = 2 };
+enum { HTL_HOST_NONE = 0, HTL_HOST_SHADPS4 = 1, HTL_HOST_LANTERN = 2, HTL_HOST_BBPORT = 3 /* BBPort */ };
 enum { HTL_PASS = 0, HTL_USE = 1, HTL_SKIP = 2 };
 enum { HTL_VIA_NONE = 0, HTL_VIA_M1 = 1, HTL_VIA_M2 = 2, HTL_VIA_POM = 3 }; /* r2: HTL_VIA_POM = a POM floor decided by pom_decide */
 
@@ -43,6 +43,28 @@ enum { HTL_VIA_NONE = 0, HTL_VIA_M1 = 1, HTL_VIA_M2 = 2, HTL_VIA_POM = 3 }; /* r
 int htl_host_of(const wchar_t* exe_path, char* why, int cap);
 void htl_set_mode(int lantern);
 int htl_mode(void); /* 1 = Lantern mode */
+/* ---- BBPort mode (HTB-1, 2026-12): a third host of the same family, SuperMedo's native PC port "bbport" (<port>\bin\bb-probe.exe).
+ * Host gate (htl_host_of, checked BEFORE the Lantern markers because a bbport development layout also has content.bin beside the
+ * exe): exe name bb-probe.exe AND <exe folder>\..\run.py AND (<exe folder>\..\bbport.ini OR <exe folder>\..\bbport-files.json).
+ * bbport mode = shadPS4 mode (htl_mode() stays 0: OpString hashes, F1, the digits 6 / 7 / 8, the present-time notice) except the
+ * places marked "BBPort": the fixed game base (as Lantern), the two vertex pre-steps (htwet_bbp.c), the online gate, HT's own disk
+ * caches.
+ * BBPort: HT's own disk caches (htwet_cache: pipelines.bin and binary-v1) are no longer forced off in bbport mode: they follow the ini
+ * key pipeline_cache with bbport's own default HTB_PCACHE_DEFAULT (0 = off; key absent, 0 or no htwet.ini = the cache off;
+ * pipeline_cache = 1 = on). With them on, every patched copy is still made or restored by HT's background threads (fix C: neither
+ * the first-batch rule nor the "at once on a cache hit" rule runs in bbport mode) and "[bbp]" log lines say how the device and the
+ * data buffer were made. */
+/* BBPort: (1) the default is ON (decided 2026-12-01): key absent or no htwet.ini = pipeline_cache 1; the key still switches it.
+ * (2) bbport's object-motion forms (htwet_bbp.h, htwet_bbpm.inc): the pixel forms are patched through an N4-only copy; a pipeline
+ * with a motion-form vertex shader (session-bound GPU addresses inside) is kept out of pipelines.bin and binary-v1. */
+#define HTB_ID "HTB-1" /* BBPort: the mode id, as HTL_ID (was the name of the internal build) */
+#define HTB_PCACHE_DEFAULT 1 /* BBPort: was 0 in BBPort. bbport mode's default of pipeline_cache (shadPS4 / Lantern: 1, unchanged) */
+void htl_set_bbport(int on);
+int htl_bbport(void); /* 1 = bbport mode */
+/* 1 = this process was started for an online / co-op session (bbport's own rule, src/local_chalice.cpp opt_in, + the launcher's
+ * seamless co-op variable): BB_ONLINE == "1", BBSC_EMULATOR set, BB_PARTY on (not empty and not 0 / off / false / no), or
+ * SHADPS4_BLOODBORNE_SEAMLESS_COOP == "1". why (ASCII) names the variable. Kernel32 only, no allocation (called in DllMain). */
+int htl_bbport_online(char* why, int cap);
 
 /* ---- configuration (init) ---- */
 typedef void (*HtlLogFn)(const char* line);

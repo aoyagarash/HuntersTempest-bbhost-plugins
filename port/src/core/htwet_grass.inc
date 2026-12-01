@@ -36,8 +36,24 @@ static void grass_note(VkDevice d,VkShaderModule module,const uint32_t *code,siz
         if(op==15){if(wc<4 || code[i+1]!=0)return;break;}
         i+=wc;
     }
-    if(g_async && grass_vertex_hash(hash))
-        (void)ht20_b2_vs(hash,code,bytes/4,&out,&words,why,sizeof why);
+    if(g_async && grass_vertex_hash(hash)){
+        /* BBPort mode only (these two hashes only): bbport's projection jitter stores Position in the OpReturn block -
+         * hbp_ret_merge joins that block with the one before it for ht20_b2_vs; HBP_NOTHING / HBP_REFUSED: the module as it is */
+        uint32_t *bc=NULL;size_t bw=0;char bwhy[200]="";
+        const int brc=htl_bbport()?hbp_ret_merge(code,bytes/4,&bc,&bw,bwhy,sizeof bwhy):HBP_NOTHING;
+        if(htl_bbport() && (InterlockedIncrement(&g_n_bbp[1][brc==HBP_DONE?0:brc==HBP_NOTHING?1:2])==1 || g_cfg.log_level>=2))
+            htlog_printf("[bbp] grass VS %08x pre-step merge: %s - %s",(unsigned)hash,brc==HBP_DONE?"DONE":brc==HBP_NOTHING?"NOTHING":"REFUSED",bwhy);
+        if(htl_bbport())why[0]=0; /* BBPort */
+        /* BBPort (BBPort mode only): the object-motion form (PhysicalStorageBuffer64) cannot be merged (OpPhi in the return block) and
+         * keeps the jitter's Position store behind the motion code: only then HTB2_LATE_POSITION. b2f is 0 for every other caller
+         * (shadPS4 mode, Lantern mode, BBPort plain form): they call ht20_b2_vs with the arguments as before */
+        {const unsigned b2f=htl_bbport()&&brc==HBP_REFUSED&&hbp_vs_psb(code,bytes/4)?(unsigned)HTB2_LATE_POSITION:0u;
+         const int b2ok=b2f?ht20_b2_vs_ex(hash,code,bytes/4,b2f,&out,&words,why,sizeof why)
+                           :ht20_b2_vs(hash,brc==HBP_DONE?bc:code,brc==HBP_DONE?bw:bytes/4,&out,&words,why,sizeof why);
+         if(htl_bbport()&&b2f&&b2ok)_snprintf_s(why,sizeof why,_TRUNCATE,"%u -> %u words",(unsigned)(bytes/4),(unsigned)words);
+         if(htl_bbport())bbm_grass_note(hash,code,bytes/4,b2ok,why);} /* BBPort: bbport mode logs the reason (was thrown away) */
+        hbp_free(bc);
+    }
     AcquireSRWLockExclusive(&grass_lock);
     for(size_t i=0;i<grass_count;++i)if(grass_vertices[i].device==d && grass_vertices[i].module==module){
         ReleaseSRWLockExclusive(&grass_lock);hte_free(out);return;

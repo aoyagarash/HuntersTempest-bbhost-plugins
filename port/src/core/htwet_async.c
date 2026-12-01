@@ -36,6 +36,7 @@ typedef struct AsJob {
     /* 0.8.1: the app's modules this job holds (the stages of the copy that are not replaced) */
     uint64_t mods[8];
     int nmods;
+    int form, nodisk; /* BBPort: HtAsJobIn's (0 unless bbport mode set them) */
 } AsJob;
 
 typedef struct AsEnt {
@@ -67,6 +68,7 @@ static volatile LONG g_started;
 static SRWLOCK g_start_lk = SRWLOCK_INIT;
 static HtAsCounts g_c;
 static volatile LONG g_refused[32];
+static volatile LONG g_refused_form[32]; /* BBPort: the form of each entry (0 unless bbport mode set HtAsJobIn.form) */
 static volatile LONG g_nref_w, g_nref_r;
 static volatile LONG64 g_ticks[2], g_tick_max[2], g_tick_n[2];
 /* per shader hash: jobs not finished yet / finished ok (the "at once on a cache hit" rule asks it) */
@@ -269,7 +271,7 @@ static uint32_t* dup_code(const uint32_t* c, size_t bytes)
 /* makes one pipeline from ci with stage fs replaced by a fresh module of code (w010: and stage vs by one of vcode when vs >= 0);
  * feedback when the cache has it */
 static VkResult make_one(VkDevice dev, const HtAsFns* f, const VkGraphicsPipelineCreateInfo* src, int fs, const uint32_t* code, size_t bytes,
-                         int vs, const uint32_t* vcode, size_t vbytes, int kind, VkPipeline* out, double* ms)
+                         int vs, const uint32_t* vcode, size_t vbytes, int kind, VkPipeline* out, double* ms, int nodisk) /* BBPort: + nodisk (0 = as before) */
 {
     VkShaderModuleCreateInfo mi;
     VkShaderModule m = VK_NULL_HANDLE, vm = VK_NULL_HANDLE;
@@ -277,7 +279,7 @@ static VkResult make_one(VkDevice dev, const HtAsFns* f, const VkGraphicsPipelin
     VkPipelineShaderStageCreateInfo st[8];
     VkPipelineCreationFeedback fbw = {0};
     VkPipelineCreationFeedbackCreateInfo fbi;
-    VkPipelineCache cache = pc_cache(dev);
+    VkPipelineCache cache = nodisk ? VK_NULL_HANDLE : pc_cache(dev); /* BBPort: nodisk = no pipelines.bin for this copy */
     LARGE_INTEGER q0, q1, qf;
     VkResult r;
     *out = VK_NULL_HANDLE;
@@ -309,7 +311,7 @@ static VkResult make_one(VkDevice dev, const HtAsFns* f, const VkGraphicsPipelin
         gi.basePipelineIndex = -1;
     }
     QueryPerformanceCounter(&q0);
-    if (ht_disk_pipe(dev,f->cgp,&gi,out,&r)) {cache=VK_NULL_HANDLE;goto pipeline_done;}
+    if (!nodisk && ht_disk_pipe(dev,f->cgp,&gi,out,&r)) {cache=VK_NULL_HANDLE;goto pipeline_done;} /* BBPort: nodisk = no binary-v1 file */
     memset(&fbw, 0, sizeof fbw);
     if (pc_feedback_ok(dev)) {
         memset(&fbi, 0, sizeof fbi);
@@ -333,16 +335,26 @@ pipeline_done:
     return r;
 }
 
-static void note_refused(uint32_t h)
+static void note_refused(uint32_t h, int form) /* BBPort: + form */
 {
     const LONG w = InterlockedIncrement(&g_nref_w) - 1;
-    if (w - g_nref_r < 32) g_refused[w & 31] = (LONG)h;
+    if (w - g_nref_r < 32) { g_refused_form[w & 31] = (LONG)form; g_refused[w & 31] = (LONG)h; }
 }
 uint32_t as_take_refused(void)
 {
     uint32_t h;
     if (g_nref_r >= g_nref_w) return 0;
     h = (uint32_t)g_refused[g_nref_r & 31];
+    InterlockedIncrement(&g_nref_r);
+    return h;
+}
+uint32_t as_take_refused_f(int* motion) /* BBPort (called in bbport mode only) */
+{
+    uint32_t h;
+    *motion = 0;
+    if (g_nref_r >= g_nref_w) return 0;
+    h = (uint32_t)g_refused[g_nref_r & 31];
+    *motion = (int)g_refused_form[g_nref_r & 31];
     InterlockedIncrement(&g_nref_r);
     return h;
 }
@@ -357,16 +369,16 @@ static void run_job(AsEnt* e, AsJob* j, const VkGraphicsPipelineCreateInfo* ci)
     const VkDevice dev = (VkDevice)(uintptr_t)j->dev;
     const uint32_t hash = j->hash;
     int destroy = 0, lost = 0;
-    if (!g_lost) r = make_one(dev, &j->f, ci, j->fs, j->code, j->bytes, j->vs, j->vcode, j->vbytes, j->kind, &pp, &ms);
+    if (!g_lost) r = make_one(dev, &j->f, ci, j->fs, j->code, j->bytes, j->vs, j->vcode, j->vbytes, j->kind, &pp, &ms, j->nodisk);
     if (r == VK_SUCCESS && j->vcode) CI(vs_done);
     if(j->grass_hash)htlog_printf("[B2] pipeline %p VS %016llx %s (VkResult %d)",(void*)(uintptr_t)j->app_handle,
            (unsigned long long)j->grass_hash,r==VK_SUCCESS?"paired":"original: driver refused paired copy",(int)r);
     if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST && j->vcode && !j->grass_hash && !g_lost) { /* w010: the marked VS refused: P without it (no dry mark) */
         htlog_printf("[async] %08x: the copy with the marked VS 3deaa573 was refused (%d): made again with the app's VS (no dry mark on it)", hash, (int)r);
-        r = make_one(dev, &j->f, ci, j->fs, j->code, j->bytes, -1, NULL, 0, j->kind, &pp, &ms);
+        r = make_one(dev, &j->f, ci, j->fs, j->code, j->bytes, -1, NULL, 0, j->kind, &pp, &ms, j->nodisk);
     }
     if (r == VK_SUCCESS && j->mcode && !g_lost) {
-        rm = make_one(dev, &j->f, ci, j->fs, j->mcode, j->mbytes, -1, NULL, 0, PCK_MAG, &pm, &mm);
+        rm = make_one(dev, &j->f, ci, j->fs, j->mcode, j->mbytes, -1, NULL, 0, PCK_MAG, &pm, &mm, j->nodisk);
         if (rm != VK_SUCCESS) {
             htlog_printf("[async] %08x: the magenta copy was refused (%d): the original is bound in Tint too", hash, (int)rm);
             pm = VK_NULL_HANDLE;
@@ -417,7 +429,7 @@ static void run_job(AsEnt* e, AsJob* j, const VkGraphicsPipelineCreateInfo* ci)
                 htlog_printf("[async] VK_ERROR_DEVICE_LOST while making a patched pipeline: no more background work this run (the originals stay)");
             }
         } else {
-            note_refused(hash);
+            note_refused(hash, j->form);
             htlog_printf("[async] %08x: the driver refused the patched pipeline (%d): the original stays, this kind is not patched again", hash, (int)r);
         }
     }
@@ -503,6 +515,8 @@ int as_submit(const HtAsJobIn* in, int now, const HtAsFns* f, char* why, int wn)
     j->hash = in->hash;
     j->kind = in->kind;
     j->grass_hash = in->grass_hash;
+    j->form = in->form;     /* BBPort */
+    j->nodisk = in->nodisk; /* BBPort */
     j->app_handle = (uint64_t)(uintptr_t)in->app;
     j->code = dup_code(in->code, in->bytes);
     j->mcode = in->mcode ? dup_code(in->mcode, in->mbytes) : NULL;

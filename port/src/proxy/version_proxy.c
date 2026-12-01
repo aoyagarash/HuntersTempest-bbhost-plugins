@@ -49,8 +49,9 @@
 #define ENV_CAP 4096
 
 HtHookInfo g_hookinfo;
-static int g_host;            /* HTL-1: HTL_HOST_SHADPS4 / HTL_HOST_LANTERN */
+static int g_host;            /* HTL-1: HTL_HOST_SHADPS4 / HTL_HOST_LANTERN; BBPort: / HTL_HOST_BBPORT */
 static char g_host_why[200]; /* HTL-1 */
+static char g_online_why[96]; /* BBPort: bbport mode, why this launch is an online / co-op one */
 static HMODULE g_self_mod; /* this DLL */
 
 static const char* const RID_TXT[5] = {" (unknown)", " (low)", " (medium)", " (high = elevated)", " (system)"};
@@ -369,7 +370,7 @@ static void iat_install(void)
         PVOID prev;
         lg_s("import    : "); lg_s(found[k].dll); lg_s(" GetProcAddress slot rva "); lg_x(found[k].rva);
         lg_s(" (research rva "); lg_x(htl_mode() ? HTL_GPA_RVA : HTWET_RESEARCH_GPA_RVA); /* HTL-1: bb-probe.exe 0.9.43 */
-        lg_s(found[k].rva == (htl_mode() ? HTL_GPA_RVA : HTWET_RESEARCH_GPA_RVA) ? ": same)" : htl_mode() ? ": differs - another Lantern build?)" : ": differs - another shadPS4 build?)");
+        lg_s(found[k].rva == (htl_mode() ? HTL_GPA_RVA : HTWET_RESEARCH_GPA_RVA) ? ": same)" : htl_mode() ? ": differs - another Lantern build?)" : htl_bbport() ? ": shadPS4's; none is known for bbport)" /* BBPort */ : ": differs - another shadPS4 build?)");
         lg_s("\r\n");
         if (found[k].rva & 7u) { lg_s("  result  : skipped - the slot is not 8-byte aligned\r\n"); continue; }
         if (!rd(slot, &old, sizeof old) || !old) { lg_s("  result  : skipped - the slot is unreadable or empty\r\n"); continue; }
@@ -489,7 +490,7 @@ static void write_status(const SYSTEMTIME* st)
 static void proxy_attach(HINSTANCE self)
 {
     DWORD n, rid;
-    int i, base, len, enabled, plog;
+    int i, base, len, enabled, plog, online = 0; /* BBPort: online */
     SYSTEMTIME st;
 
     /* 1. exe file name gate: anything but shadPS4.exe -> nothing at all.
@@ -506,6 +507,7 @@ static void proxy_attach(HINSTANCE self)
     g_host = htl_host_of(g_exe, g_host_why, (int)sizeof g_host_why);
     if (g_host == HTL_HOST_NONE) return;
     htl_set_mode(g_host == HTL_HOST_LANTERN);
+    htl_set_bbport(g_host == HTL_HOST_BBPORT); /* BBPort: bbport mode = shadPS4 mode (htl_mode() 0) + the places marked BBPort */
 
     /* 2. this DLL's folder */
     n = GetModuleFileNameW(self, g_dir, PATH_CAP);
@@ -523,23 +525,33 @@ static void proxy_attach(HINSTANCE self)
     /* 2.0.0: the proxy file is written only with logs = 1 (default 0; proxy_log = 0 still turns it off then) */
     plog = htwet_ini_get_int(g_ini, len, "logs", 0) == 1 && htwet_ini_get_int(g_ini, len, "proxy_log", 1) != 0;
     if (!enabled) return; /* enabled=0 switches everything off, including this file */
+    /* BBPort mode only: an online / co-op launch switches the DLL off completely - nothing is hooked, so the layer never
+     * starts: no shader is changed, no game memory is read, no flag is written. The environment is the launcher's (inherited). */
+    if (g_host == HTL_HOST_BBPORT) online = htl_bbport_online(g_online_why, (int)sizeof g_online_why);
 
     GetLocalTime(&st);
     rid = htwet_integrity_rid();
     g_hookinfo.integrity = rid;
 
     lg_s("Hunter's Tempest " HT20_VERSION_DISPLAY " proxy (VERSION.dll forwarder + GetProcAddress IAT hook)\r\n");
+    /* BBPort: BBPort's "build     : ... a TEST build" line is gone; the host line below names the mode */
     lg_s("time      : ");
     lg_u(st.wYear); lg_s("-"); lg_u2(st.wMonth); lg_s("-"); lg_u2(st.wDay); lg_s(" ");
     lg_u2(st.wHour); lg_s(":"); lg_u2(st.wMinute); lg_s(":"); lg_u2(st.wSecond); lg_s("\r\n");
     lg_s("exe       : "); lg_w(g_exe); lg_s("\r\n");
-    lg_s("host      : "); lg_s(g_host == HTL_HOST_LANTERN ? "Lantern mode (" HTL_ID ") - " : "shadPS4 mode - "); lg_s(g_host_why); lg_s("\r\n"); /* HTL-1 */
+    lg_s("host      : "); lg_s(g_host == HTL_HOST_LANTERN ? "Lantern mode (" HTL_ID ") - " : g_host == HTL_HOST_BBPORT ? "BBPort mode (" HTB_ID ") - " : "shadPS4 mode - "); lg_s(g_host_why); lg_s("\r\n"); /* HTL-1; BBPort: + bbport */
     lg_s("pid       : "); lg_u(GetCurrentProcessId()); lg_s("\r\n");
     lg_s("dll folder: "); lg_w(g_dir); lg_s("\r\n");
     lg_s("ini       : "); lg_s(len < 0 ? "missing (defaults: enabled=1 logs=0)" : "read"); lg_s("\r\n");
     lg_s("integrity : "); lg_x(rid);
     lg_s(RID_TXT[rid == 0 ? 0 : rid >= 0x4000 ? 4 : rid >= 0x3000 ? 3 : rid >= 0x2000 ? 2 : 1]);
     lg_s("\r\n");
+    if (online) { /* BBPort */
+        lg_s("decision  : OFF - bbport online / co-op launch: "); lg_s(g_online_why);
+        lg_s(". Nothing was hooked: no shader is changed, no game memory is read, no flag is written.\r\n");
+        if (plog) write_status(&st);
+        return;
+    }
     lg_s("entry     : iat-hook (works at any integrity level; no Vulkan layer manifest and no environment variable is used)\r\n");
     iat_install();
     lg_s("env (information only, nothing is set):\r\n");

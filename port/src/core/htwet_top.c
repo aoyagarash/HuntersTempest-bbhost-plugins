@@ -47,6 +47,9 @@
 #include "htwet_layer.h"
 #include "htwet_rainsw.h" /* w015L HTR-OFF */
 #include "htwet_lantern.h" /* HTL-1: Lantern Engine (bb-probe.exe) */
+#include "htwet_bbp.h"     /* BBPort: bbport's vertex epilogue pre-steps (bbport mode only) */
+#define HTB_M2_TEXT "is added (the split pre-step, then the mark with PhysicalStorageBuffer allowed)" /* BBPort: string only */
+#define HTB_GRASS_TEXT "get their two B2 outputs behind the last Position store of the world / eye block (the jitter's later Position store stays where it is), so grass is wet in motion pipelines too" /* BBPort: string only */
 #include "htwet_slkind.h"  /* r2 F8: vulkan-1.dll / Streamline's sl.interposer.dll */
 #include "htwet_log.h"
 #include "htwet_hook.h"
@@ -90,11 +93,18 @@ static int g_pcache_cfg = 1, g_async = 1, g_async_threads = 2, g_notice = 1, g_n
 static volatile LONG g_synchit = 1;        /* the "made at once on a cache hit" rule (off after 3 slow ones) */
 static volatile LONG g_synchit_strikes;
 static void bad_add(uint32_t h);
+static void bad_add_f(uint32_t h, int motion); /* BBPort (htwet_bbpm.inc; bbport mode only) */
+static void bbm_second(double now);            /* BBPort */
+static void bbm_grass_note(uint64_t hash, const uint32_t* code, size_t words, int ok, const char* why); /* BBPort */
 /* w010 (stage 4, fixed at the start): 1 = dry_enemies.txt had a target, patch / enemy / async_compile on: the 9 dry rows get the DRY
  * variant and their background copies P the marked VS 3deaa573 (else every module and every byte as w009) */
 static int g_dry_start;
 static int g_dry_why;   /* why not: 0 built, 1 no target, 2 patch / enemy off, 3 async_compile = 0 */
 static volatile LONG g_n_vs, g_n_vs_marked, g_n_vs_refused, g_n_vs_pipes, g_n_vs_nomark, g_n_dry_fs, g_n_dry_fs_ref;
+static volatile LONG g_n_bbp[2][3]; /* BBPort (bbport mode): the pre-steps' results - [0] split (VS 3deaa573) / [1] merge (grass VS); done, nothing, refused */
+/* BBPort (bbport mode): the object-motion forms. g_n_bbm[kind][0 seen, 1 patched, 2 refused] (modules; kinds in htwet_bbpm.inc);
+ * vertex modules in PhysicalStorageBuffer64 form (and the ones the table could not hold); copies kept out of HT's disk caches */
+static volatile LONG g_n_bbm[6][3], g_n_bbm_psb, g_n_bbm_psb_lost, g_n_bbm_nodisk;
 static HtEwDm g_dm;     /* w010: the records of the next publish (worker only) */
 /* w011 (0.9.4, fixed at the start): INI tint_reason. 0 = Off (the default) = bbhost e016's binary Tint HTEW-TB-1 (View Tint: dry in Wet
  * = white, wet = e015's cyan; the enemy templates DT / PT / DDT); 1 = On = e015's colours by reason (w010's templates word for word) */
@@ -131,8 +141,12 @@ static void row_keys_parse(const char* ini, int len)
         if (htwet_ini_get_str(ini, len, HTUI_KEY_INI[k], v, (int)sizeof v)) {
             vk[k] = htui_key_of(v);
             if (vk[k] < 0) { htlog_printf("[ini] %s = \"%s\": unknown key name, no key", HTUI_KEY_INI[k], v); vk[k] = 0; }
-            else if (!htl_mode() && vk[k] >= VK_F6 && vk[k] <= VK_F8)
-                htlog_printf("[ini] %s = %s: shadPS4 itself uses F6 / F7 / F8 (global.ini) - both will react", HTUI_KEY_INI[k], v);
+            else if (!htl_mode() && vk[k] >= (htl_bbport() ? VK_F7 : VK_F6) && vk[k] <= VK_F8) { /* BBPort: BBPort's own hotkeys are F7 / F8 */
+                if (htl_bbport())
+                    htlog_printf("[ini] %s = %s: BBPort itself uses F7 / F8 (input.ini: hotkey_toggle_mouse_to_joystick, hotkey_reload_inputs) - both will react", HTUI_KEY_INI[k], v);
+                else
+                    htlog_printf("[ini] %s = %s: shadPS4 itself uses F6 / F7 / F8 (global.ini) - both will react", HTUI_KEY_INI[k], v);
+            }
             else if (vk[k] >= HT16_VK_FIRST(htl_mode()) && vk[k] <= HT16_VK_FIRST(htl_mode()) + 2) { /* r4: htwet_ui.c digit_given_way; r4b: both hosts */
                 char kn[8];
                 _snprintf_s(kn, sizeof kn, _TRUNCATE, htl_mode() ? "F%d" : "%d", 6 + vk[k] - HT16_VK_FIRST(htl_mode()));
@@ -466,6 +480,12 @@ static BOOL CALLBACK init_once_fn(PINIT_ONCE once, PVOID param, PVOID* ctx)
         ov[1023] = 0;
         htl_cfg(xd, ov, htwet_ini_get_int(ini, len, "log_level", 1), htl_log);
     }
+    if (htl_bbport()) { /* BBPort: bbport mode (decided in DllMain) = shadPS4 mode + the fixed game base (bb-probe.exe exports no base) + its title */
+        game_set_fixed_base(HTL_EBOOT_BASE);
+        htui_set_title(L"Hunter's Tempest 設定（BBPort）"); /* BBPort: the name, as （Lantern） above */
+        g_htp_skip_out_loc7 = 1; /* BBPort: the object-motion pixel form has one more Output (Location 7, the motion vector): the floor */
+        g_hte_skip_out_loc7 = 1; /*      and enemy patchers leave it alone (the two flags Lantern mode sets; bbm_prestep checks the form) */
+    }
     g_cfg.ini_found = len >= 0;
     if (len >= 0) {
         g_cfg.enabled = htwet_ini_get_int(ini, len, "enabled", 1) != 0;
@@ -518,6 +538,11 @@ static BOOL CALLBACK init_once_fn(PINIT_ONCE once, PVOID param, PVOID* ctx)
             }
         }
     }
+    /* BBPort: in bbport mode HT's own disk caches follow the INI key pipeline_cache with bbport's own default HTB_PCACHE_DEFAULT.
+     * BBPort: that default is 1 - key absent or no htwet.ini = ON (as shadPS4 mode without the key); pipeline_cache = 0 = OFF, exactly
+     * BBPort (no htwet_cache folder, vkCreateDevice goes to the real function with the app's create info, the data buffer without
+     * capture / replay). (earlier builds forced 0 here or had 0 as the default.) */
+    if (htl_bbport()) g_pcache_cfg = len >= 0 ? htwet_ini_get_int(ini, len, "pipeline_cache", HTB_PCACHE_DEFAULT) != 0 : HTB_PCACHE_DEFAULT;
     if (g_cfg.log_level < 0) g_cfg.log_level = 0;
     if (g_cfg.log_level > 2) g_cfg.log_level = 2;
     if (g_cfg.log_cap_mb < 1) g_cfg.log_cap_mb = 1;
@@ -586,8 +611,26 @@ static BOOL CALLBACK init_once_fn(PINIT_ONCE once, PVOID param, PVOID* ctx)
                      g_cfg.read_memory ? "read (fixed addresses, ReadProcessMemory only)" : "not read (read_memory=0)", st.wYear, st.wMonth,
                      st.wDay, st.wHour, st.wMinute, st.wSecond);
     }
-    htlog_printf("[layer] entry: iat-hook - shadPS4.exe's GetProcAddress hands out this DLL's vkGetInstanceProcAddr, which sits on top "
-                 "of the Vulkan chain (no loader layer, no manifest, no environment variable)");
+    if (htl_bbport()) /* BBPort: the mode line, in the first lines of the log (BBPort mode only) */
+        htlog_printf("[layer] BBPort mode (" HTB_ID ") is active (bb-probe.exe with ..\\run.py + ..\\bbport.ini / "
+                     "..\\bbport-files.json) = shadPS4 mode (OpString hashes; settings window F1; keys 6 / 7 / 8 and Shift+6..8; the "
+                     "present-time notice) except: the game image at the fixed base 0x%llx (16-byte signature at +0x13cfb60, "
+                     "ReadProcessMemory only; no match = no game state and no flag write, checked again every 100 ms); the vertex pre-steps "
+                     HBP_ID " in front of the VS 3deaa573 dry mark (split) and the grass VS 3eaa5555 / bc03d90c (merge); "
+                     "it covers BBPort's object-motion forms (the same hashes with an Output at Location 7; default ON for RTX / RX 7000+): "
+                     "the floor, enemy / character and grass PIXEL forms are patched through an N4-only copy (the 35 motion instructions and "
+                     "their store stay word for word; any other shape with a Location 7 output stays the game's); the motion VERTEX forms "
+                     "(PhysicalStorageBuffer64): VS 3deaa573 dry mark " HTB_M2_TEXT "; grass VS 3eaa5555 / bc03d90c " HTB_GRASS_TEXT "; "
+                     "a driver refusal is kept per hash AND form; pipelines with a motion vertex shader "
+                     "are kept out of htwet_cache (session-bound); counters in the \"[bbp] 1s\" line; HT's own disk caches "
+                     "follow pipeline_cache in htwet.ini (BBPort default %d; this run: %s); off completely in an " /* BBPort: was OFF (forced) */
+                     "online / co-op launch (decided in DllMain: BB_ONLINE=1, BBSC_EMULATOR, BB_PARTY, SHADPS4_BLOODBORNE_SEAMLESS_COOP=1). "
+                     "Everything lives beside this DLL (htwet.ini, dry_enemies.txt, htwet_shelter, htwet_logs)", HTL_EBOOT_BASE, HTB_PCACHE_DEFAULT,
+                     g_cfg.enabled && g_cfg.patch && g_pcache_cfg
+                         ? "ON - htwet_cache beside this DLL, vkCreateDevice asks for HT's additions, every patched copy is made or restored by HT's background threads"
+                         : "OFF - no htwet_cache folder, vkCreateDevice passed on unchanged");
+    htlog_printf("[layer] entry: iat-hook - %s's GetProcAddress hands out this DLL's vkGetInstanceProcAddr, which sits on top "
+                 "of the Vulkan chain (no loader layer, no manifest, no environment variable)", htl_bbport() ? "bb-probe.exe" : "shadPS4.exe"); /* BBPort: the name */
     htlog_printf("[layer] exe %s, pid %lu, integrity 0x%lx%s", u1, GetCurrentProcessId(), rid,
                  rid >= 0x4000 ? " (system)" : rid >= 0x3000 ? " (high = elevated)" : rid >= 0x2000 ? " (medium)" : rid ? " (low)" : " (unknown)");
     htlog_printf("[layer] IAT hook installed in DllMain: %d slot(s), research rva 0x%x matched: %s", g_hookinfo.hooked, HTWET_RESEARCH_GPA_RVA,
@@ -1108,6 +1151,10 @@ static DWORD WINAPI worker_main(LPVOID param)
             uint32_t hr;
             f6_check(now, as_pending()); /* port_nvidia_fix F6 */
             nt_tick(now, as_pending());
+            if (htl_bbport()) { /* BBPort: hash + form (a refused motion form does not switch off the plain form, and the other way round) */
+                int hm = 0;
+                while ((hr = as_take_refused_f(&hm)) != 0) bad_add_f(hr, hm);
+            } else
             while ((hr = as_take_refused()) != 0) bad_add(hr);
         }
         if (now - last_status >= 1.0 - 0.005) {
@@ -1127,6 +1174,7 @@ static DWORD WINAPI worker_main(LPVOID param)
                 }
             }
             if (g_cfg.log_level >= 1) status_line(now, &gr, &st);
+            if (htl_bbport() && g_cfg.log_level >= 1) bbm_second(now); /* BBPort: the object-motion counters (only when they changed) */
             if (g_cfg.log_level >= 1) { /* w010: the dry line (only when it changed) */
                 static char dlast[700];
                 char dl[700];
@@ -1582,6 +1630,9 @@ static void make_data_buffer(InstEnt* ie, VkPhysicalDevice phys, DevEnt* e, cons
     r = cb(e->dev, &bi, NULL, &e->buf);
     if (r != VK_SUCCESS && attempt && r != VK_ERROR_DEVICE_LOST) {
         e->buf=VK_NULL_HANDLE;
+        if (htl_bbport()) /* BBPort mode only: each fall to a lower stage is logged */
+            htlog_printf("[bbp] data buffer: stage %d fell at vkCreateBuffer (VkResult %d; recorded capture values buffer 0x%llx, memory 0x%llx): "
+                         "trying stage %d", attempt, (int)r, (unsigned long long)capture_buf, (unsigned long long)capture_mem, attempt - 1);
         make_data_buffer(ie,phys,e,ci,attempt-1);return;
     }
     if (r != VK_SUCCESS) { htlog_printf("[data] vkCreateBuffer %d: no patch on this device", (int)r); e->buf = VK_NULL_HANDLE; return; }
@@ -1629,6 +1680,9 @@ static void make_data_buffer(InstEnt* ie, VkPhysicalDevice phys, DevEnt* e, cons
         e->mem = VK_NULL_HANDLE;
         e->buf = VK_NULL_HANDLE;
         e->addr = 0;
+        if (htl_bbport() && attempt && r != VK_ERROR_DEVICE_LOST) /* BBPort mode only: the "[data] ... no patch" line above was this stage only */
+            htlog_printf("[bbp] data buffer: stage %d fell (%s, VkResult %d; recorded capture values buffer 0x%llx, memory 0x%llx): trying stage %d",
+                         attempt, why, (int)r, (unsigned long long)capture_buf, (unsigned long long)capture_mem, attempt - 1);
         if(attempt && r!=VK_ERROR_DEVICE_LOST) make_data_buffer(ie,phys,e,ci,attempt-1);
         return;
     }
@@ -1636,6 +1690,12 @@ static void make_data_buffer(InstEnt* ie, VkPhysicalDevice phys, DevEnt* e, cons
     InterlockedIncrement(&g_n_buf);
     htlog_printf("[data] data buffer: %u bytes, memory type %u (flags 0x%x), device address 0x%016llx, zeroed (off) before the app got the device",
                  HTW_BUF_BYTES, type, mp.memoryTypes[type].propertyFlags, (unsigned long long)e->addr);
+    if (htl_bbport()) /* BBPort mode only: the stage the buffer was made at, what the address file held and this run's address */
+        htlog_printf("[bbp] data buffer made at stage %d = %s (2 = replay of the recorded address, 1 = record only, 0 = plain); recorded capture "
+                     "values (buffer-%llu.addr, read at stage 2 only): buffer 0x%llx, memory 0x%llx (0 = none or not read); this run's device address 0x%016llx", attempt, /* BBPort: text */
+                     attempt == 2 ? (capture_buf || capture_mem ? "replay of the recorded address" : "record (stage 2, no recorded address yet)")
+                                  : attempt == 1 ? "record only (after a fall from stage 2)" : "plain (no capture / replay)",
+                     (unsigned long long)bi.size, (unsigned long long)capture_buf, (unsigned long long)capture_mem, (unsigned long long)e->addr);
 }
 
 static VkResult VKAPI_CALL ht_CreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* alloc, VkDevice* out)
@@ -1651,6 +1711,14 @@ static VkResult VKAPI_CALL ht_CreateDevice(VkPhysicalDevice phys, const VkDevice
     }
     if(ie && g_cfg.enabled && g_cfg.patch && g_pcache_cfg) r=disk_device_create(ie->inst,ie->gipa,phys,create,ci,alloc,out,&disk_enabled);
     else r = create(phys, ci, alloc, out);
+    if (htl_bbport()) /* BBPort mode only: how the device was made - ht_disk.cpp's silent returns to the app's settings show here */
+        htlog_printf("[bbp] vkCreateDevice result %d: %s (pipeline_cache=%d, enabled=%d, patch=%d)", (int)r,
+                     r != VK_SUCCESS ? "NO device was made (the call failed; this line says nothing about whose settings were used)" /* BBPort */
+                     : disk_enabled ? "made WITH HT's additions for the disk cache (VK_KHR_pipeline_binary, its feature, bufferDeviceAddressCaptureReplay)"
+                     : !(ie && g_cfg.enabled && g_cfg.patch && g_pcache_cfg) ? "the app's own settings, HT's disk caches are off (nothing was asked for)"
+                     : "the app's OWN settings - HT's additions were NOT applied (an extension or feature is missing, the feature chain is not "
+                       "one HT can copy, or the driver declined them): no pipeline binaries on disk and no address replay in this run (pipelines.bin still runs)",
+                     (int)g_pcache_cfg, (int)g_cfg.enabled, (int)g_cfg.patch);
     if (r == VK_SUCCESS && out && *out && ie && ie->GetPhysicalDeviceProperties) { /* r2h2 B2: the GPU vendor decides the present-time hooks on Streamline */
         VkPhysicalDeviceProperties vp;
         memset(&vp, 0, sizeof vp);
@@ -1681,6 +1749,11 @@ static VkResult VKAPI_CALL ht_CreateDevice(VkPhysicalDevice phys, const VkDevice
             ensure_init();
             e->phys = phys;
             e->disk=disk_enabled && gd ? disk_open(d,gd,g_cfg.dll_dir) : NULL;
+            if (htl_bbport() && disk_enabled) /* BBPort mode only: disk_open's silent NULL returns show here */
+                htlog_printf("[bbp] disk_open: %s", !e->disk ? "NOT opened (a pipeline-binary device function, the driver's global key, the graphics "
+                             "profile or the folder is missing): no pipeline binaries on disk, the data buffer without capture / replay"
+                             : disk_first_batch(e->disk) ? "htwet_cache\\binary-v1 opened beside the DLL; no .bin in it yet (this run fills it)"
+                             : "htwet_cache\\binary-v1 opened beside the DLL; it holds .bin files (this run restores what matches)");
             if (g_cfg.enabled) make_data_buffer(ie, phys, e, ci,e->disk ? 2 : 0);
             if (e->addr && ie && ie->GetPhysicalDeviceProperties) { /* w006: the DLL's pipeline cache and the notice of this device */
                 VkPhysicalDeviceProperties pp;
@@ -1901,6 +1974,7 @@ static int em_dry(VkDevice d, VkShaderModule m)
     return r;
 }
 #include "htwet_grass.inc"
+#include "htwet_bbpm.inc" /* BBPort: bbport's object-motion forms (reached only from htl_bbport() branches) */
 /* w010: the marked code of the app's VS 3deaa573 modules (the app's module stays the original), by (device, handle) */
 #define MAX_VM 512
 typedef struct VMod { VkDevice dev; VkShaderModule mod; uint32_t* code; size_t bytes; } VMod;
@@ -2050,11 +2124,13 @@ static void destroy_device(int via, VkDevice device, const VkAllocationCallbacks
     if (device) pm_remove(device, VK_NULL_HANDLE, 1);
     if (device) em_remove(device, VK_NULL_HANDLE, 1);
     if (device) grass_forget(device,VK_NULL_HANDLE);
+    if (device && htl_bbport()) bbm_psb_forget(device, VK_NULL_HANDLE); /* BBPort */
     if (device) vm_remove(device, VK_NULL_HANDLE, 1); /* w010 */
     if (e) set_used(&e->used, 0);
     if (f) f(device, alloc);
     else if (device) st_error("vkDestroyDevice: no real function found: not forwarded");
     htlog_printf("[dev] vkDestroyDevice");
+    if (htl_bbport()) bbm_summary("vkDestroyDevice"); /* BBPort */
     w003_summary("vkDestroyDevice");
     enemy_summary("vkDestroyDevice");
     st_final("vkDestroyDevice", 0);
@@ -2064,7 +2140,8 @@ static void destroy_device(int via, VkDevice device, const VkAllocationCallbacks
  * enemy = 1 (htwet_epatch.c); a refused module, a driver refusal or a hash the driver refused before -> the app's create info.
  * Every other module: the app's create info as it is (w004a). */
 static VkResult create_enemy_module(int via, VkDevice device, const VkShaderModuleCreateInfo* ci, const VkAllocationCallbacks* alloc,
-                                    VkShaderModule* mod, DevEnt* e, const uint32_t* sp, size_t sw) /* HTL-1: sp / sw = what the patchers read */
+                                    VkShaderModule* mod, DevEnt* e, const uint32_t* sp, size_t sw, /* HTL-1: sp / sw = what the patchers read */
+                                    int bform) /* BBPort: 1 = sp / sw is the N4-only copy of an object-motion form (bbport mode; 0 elsewhere) */
 {
     PFN_vkCreateShaderModule f = (PFN_vkCreateShaderModule)dev_real(device, F_CreateShaderModule, via, &e);
     SpvMarker mk;
@@ -2085,14 +2162,26 @@ static VkResult create_enemy_module(int via, VkDevice device, const VkShaderModu
             const LONG nv = InterlockedIncrement(&g_n_vs);
             r = f(device, ci, alloc, mod);
             if (r != VK_SUCCESS || !*mod) return r;
-            rc = htv_mark_ex(sp, sw, e->addr, htl_mode() ? HTV_ALLOW_PSB : 0u, &vc, &vw, &vi, why, sizeof why); /* HTL-DRY */
+            {   /* BBPort mode only (this hash only): bbport's projection jitter sits in the OpReturn block - hbp_ret_split puts the
+                 * OpReturn alone in a new block for the mark; HBP_NOTHING / HBP_REFUSED: the module as it is (the mark says its own refusal) */
+                uint32_t* bc = NULL;
+                size_t bw = 0;
+                char bwhy[200] = "";
+                const int brc = htl_bbport() ? hbp_ret_split(sp, sw, &bc, &bw, bwhy, sizeof bwhy) : HBP_NOTHING;
+                if (htl_bbport() && (InterlockedIncrement(&g_n_bbp[0][brc == HBP_DONE ? 0 : brc == HBP_NOTHING ? 1 : 2]) == 1 || g_cfg.log_level >= 2))
+                    htlog_printf("[bbp] VS %08x pre-step split: %s - %s", HTV_MARK_HASH, brc == HBP_DONE ? "DONE" : brc == HBP_NOTHING ? "NOTHING" : "REFUSED", bwhy);
+                rc = htv_mark_ex(brc == HBP_DONE ? bc : sp, brc == HBP_DONE ? bw : sw, e->addr, (htl_mode() || htl_bbport()) ? HTV_ALLOW_PSB : 0u, &vc, &vw, &vi, why, sizeof why); /* HTL-DRY; BBPort M2: + bbport mode (the same value as before when htl_bbport() == 0) */
+                hbp_free(bc);
+            }
             if (rc == HTV_PATCHED && vm_add(device, *mod, vc, vw * 4u)) {
                 const LONG nm = InterlockedIncrement(&g_n_vs_marked);
                 if (nm == 1 || g_cfg.log_level >= 2) htlog_printf("[dry] VS %08x marked (" HTV_MARK_ID "): %s (module %ld, thread %lu)", HTV_MARK_HASH, why, nv, GetCurrentThreadId());
+                if (htl_bbport()) bbm_vs_note(sp, sw, 1, why); /* BBPort */
             } else {
                 const LONG nr = InterlockedIncrement(&g_n_vs_refused);
                 if (rc == HTV_PATCHED) { htv_free(vc); _snprintf_s(why, sizeof why, _TRUNCATE, "the marked-VS table is full"); }
                 if (nr == 1 || g_cfg.log_level >= 2) htlog_printf("[dry] VS %08x NOT marked (it stays the game's; its draws are never dry-marked): %s", HTV_MARK_HASH, why);
+                if (htl_bbport()) bbm_vs_note(sp, sw, 0, why); /* BBPort */
             }
             return r;
         }
@@ -2101,6 +2190,7 @@ static VkResult create_enemy_module(int via, VkDevice device, const VkShaderModu
     InterlockedIncrement(&g_n_enemy);
     nf = InterlockedIncrement(&g_fam_mods[fam]);
     first = nf == 1;
+    if (htl_bbport() && bform) first = first_seen_f((uint32_t)mk.hash, 1); /* BBPort: the first motion form of a hash gets its log line too */
     if (!g_enemy_start) {
         r = f(device, ci, alloc, mod);
         if (r == VK_SUCCESS && *mod) em_add(device, *mod, fam, 0);
@@ -2124,7 +2214,7 @@ static VkResult create_enemy_module(int via, VkDevice device, const VkShaderModu
         return r;
     }
     if (rc != HTE_PATCHED) rc = hte_patch_ex(sp, sw, e->addr, (mk.hash==HT_GRASS_PS?HTE_VAR_GRASS_V:HTE_VAR_WET) | tint_tbflag(), &pc, &pw, &inf, why, sizeof why); /* w011 */
-    if (rc == HTE_PATCHED && is_bad((uint32_t)mk.hash)) {
+    if (rc == HTE_PATCHED && (htl_bbport() ? is_bad_f((uint32_t)mk.hash, bform) : is_bad((uint32_t)mk.hash))) { /* BBPort: bbport = hash + form */
         rc = HTE_REFUSED;
         _snprintf_s(why, sizeof why, _TRUNCATE, "the driver refused this kind's patched code before");
     }
@@ -2199,6 +2289,7 @@ static VkResult create_enemy_module(int via, VkDevice device, const VkShaderModu
             htlog_printf("[enemy] %08x: tracking table full: the original module is used", HTE_FAM[fam].hash);
         } else {
             InterlockedIncrement(&g_n_drv_refused);
+            if (htl_bbport()) bad_add_f((uint32_t)mk.hash, bform); else /* BBPort: bbport = hash + form */
             bad_add((uint32_t)mk.hash);
             htlog_printf("[enemy] %08x: the driver refused the patched module (vkCreateShaderModule %d): the original is used, this kind is "
                          "not patched again", HTE_FAM[fam].hash, (int)r);
@@ -2214,7 +2305,7 @@ static VkResult create_enemy_module(int via, VkDevice device, const VkShaderModu
     }
     InterlockedIncrement(&g_n_erefused);
     InterlockedIncrement(&g_rc_enemy[ref_class(why)]); /* port_nvidia_fix F6 */
-    if (InterlockedIncrement(&g_fam_ref[fam]) == 1 || g_cfg.log_level >= 2)
+    if (InterlockedIncrement(&g_fam_ref[fam]) == 1 || g_cfg.log_level >= 2 || (htl_bbport() && bform && first_refused_f((uint32_t)mk.hash, 1))) /* BBPort: + the first refused motion form */
         htlog_printf("[enemy] %08x %s REFUSED (the original is used): %s", HTE_FAM[fam].hash, HTE_FAM[fam].name, why);
     hte_free(pc);
     r = f(device, ci, alloc, mod);
@@ -2247,24 +2338,30 @@ static VkResult create_shader_module(int via, VkDevice device, const VkShaderMod
         size_t lw = 0;
         uint64_t lh = 0;
         int lvia = 0, lrc = htl_mode() ? htl_prepare2(ci->pCode, ci->codeSize, &lan, &lw, &lh, &lvia, &l1m) : HTL_PASS; /* HTL-1A: + M1's answer */
-        const uint32_t* sp = lrc == HTL_USE ? lan : ci->pCode;
-        const size_t sw = lrc == HTL_USE ? lw : ci->codeSize / 4u;
+        /* BBPort mode only: bform 1 = the object-motion form of a pixel shader: the patchers read bm / bmw = its N4-only copy
+         * (htwet_bbpm.inc); 2 = an Output at Location 7 in another shape: untouched, as HTL_SKIP; 0 = everything else (and always 0
+         * outside bbport mode: sp / sw / rc below then have their old values and evaluation order) */
+        uint32_t* bm = NULL;
+        size_t bmw = 0;
+        const int bform = htl_bbport() ? bbm_prestep(ci->pCode, ci->codeSize / 4u, &bm, &bmw) : 0;
+        const uint32_t* sp = bform == 1 ? bm : lrc == HTL_USE ? lan : ci->pCode;
+        const size_t sw = bform == 1 ? bmw : lrc == HTL_USE ? lw : ci->codeSize / 4u;
         int rc;
         memset(&inf, 0, sizeof inf);
         why[0] = 0;
         l1k = lrc == HTL_USE ? 2 : lrc == HTL_SKIP ? 3 : 1; /* HTL-1A */
         l1h = lh;
         l1v = lvia;
-        rc = lrc == HTL_SKIP ? HTP_NOT_FLOOR : htp_patch_ex(sp, sw, e->addr, g_ib_tmpl, &pc, &pw, &inf, why, sizeof why); /* w008: WET-16 (ib only names the run) */
-        if (lrc == HTL_SKIP) {
+        rc = lrc == HTL_SKIP || bform == 2 ? HTP_NOT_FLOOR : htp_patch_ex(sp, sw, e->addr, g_ib_tmpl, &pc, &pw, &inf, why, sizeof why); /* w008: WET-16 (ib only names the run) */
+        if (lrc == HTL_SKIP || bform == 2) { /* BBPort: + bform == 2 */
             r = f(device, ci, alloc, mod); /* HTL-1: a target Lantern changed after its cache (POM / effects), or no cache table: untouched */
         } else if (rc == HTP_NOT_FLOOR) {
-            r = create_enemy_module(via, device, ci, alloc, mod, e, sp, sw); /* w004b: the enemy families, else the app's create info as it is */
+            r = create_enemy_module(via, device, ci, alloc, mod, e, sp, sw, bform == 1); /* w004b: the enemy families, else the app's create info as it is */
         } else {
             const uint32_t h = (uint32_t)inf.hash;
-            const int first = first_seen(h);
+            const int first = htl_bbport() ? first_seen_f(h, bform == 1) : first_seen(h); /* BBPort: bbport = per hash and form */
             InterlockedIncrement(&g_n_floor);
-            if (rc == HTP_PATCHED && is_bad(h)) {
+            if (rc == HTP_PATCHED && (htl_bbport() ? is_bad_f(h, bform == 1) : is_bad(h))) { /* BBPort: bbport = hash + form */
                 rc = HTP_REFUSED;
                 _snprintf_s(why, sizeof why, _TRUNCATE, "the driver refused this kind's patched code before");
             }
@@ -2315,6 +2412,7 @@ static VkResult create_shader_module(int via, VkDevice device, const VkShaderMod
                         } else {
                             InterlockedIncrement(&g_n_drv_refused);
                             InterlockedIncrement(&g_rc_floor[3]); /* port_nvidia_fix F6 */
+                            if (htl_bbport()) bad_add_f(h, bform == 1); else /* BBPort: bbport = hash + form */
                             bad_add(h);
                             htlog_printf("[patch] %08x: the driver refused the patched module (vkCreateShaderModule %d): the original is used, "
                                          "this kind is not patched again", h, (int)r);
@@ -2326,10 +2424,12 @@ static VkResult create_shader_module(int via, VkDevice device, const VkShaderMod
             } else {
                 InterlockedIncrement(&g_n_refused);
                 InterlockedIncrement(&g_rc_floor[ref_class(why)]); /* port_nvidia_fix F6 */
-                if (first_refused(h) || g_cfg.log_level >= 2) htlog_printf("[patch] %08x REFUSED (the original is used): %s", h, why);
+                if ((htl_bbport() ? first_refused_f(h, bform == 1) : first_refused(h)) || g_cfg.log_level >= 2) htlog_printf("[patch] %08x REFUSED (the original is used): %s", h, why); /* BBPort: bbport = per hash and form */
                 r = f(device, ci, alloc, mod);
             }
         }
+        if (bform == 1) bbm_count_ps(device, ci, r, mod); /* BBPort (bform is 0 outside bbport mode) */
+        hbp_free(bm);                                    /* BBPort (NULL outside bbport mode) */
         htp_free(pc);
         htl_free(lan); /* HTL-1 */
     } else {
@@ -2341,6 +2441,9 @@ static VkResult create_shader_module(int via, VkDevice device, const VkShaderMod
         if(spv_marker(ci->pCode,ci->codeSize,&marker)==SPV_MARKER)hash=marker.hash;
         if(hash)grass_note(device,*mod,ci->pCode,ci->codeSize,hash);
     }
+    if (htl_bbport() && r == VK_SUCCESS && mod && *mod && ci && ci->pCode && ci->codeSize >= 20 && !(ci->codeSize & 3u) &&
+        ci->codeSize <= SPV_MAX_BYTES && hbp_vs_psb(ci->pCode, ci->codeSize / 4u))
+        bbm_psb_add(device, *mod); /* BBPort: a vertex module in PhysicalStorageBuffer64 form (session-bound GPU addresses inside) */
     if (htl_mode()) l1a_note(via, device, e, ci, r, (r == VK_SUCCESS && mod) ? *mod : VK_NULL_HANDLE, l1k, l1v, l1h, l1m); /* HTL-1A */
     st_module_created((uint64_t)(uintptr_t)device, (r == VK_SUCCESS && mod) ? *mod : VK_NULL_HANDLE, ci, r, e && GetCurrentThreadId() == e->tid);
     return r;
@@ -2356,6 +2459,7 @@ static void destroy_shader_module(int via, VkDevice device, VkShaderModule mod, 
     em_remove(device, mod, 0);
     grass_forget(device,mod);
     vm_remove(device, mod, 0); /* w010 */
+    if (htl_bbport()) bbm_psb_forget(device, mod); /* BBPort */
     /* w006 0.8.1 (async on): a queued / running background copy still uses this module (a stage it does not replace): the real
      * destroy waits for the last such job (the handle stays taken until then, so it cannot come back for another module) */
     if (f && as_on() && as_module_destroy(device, mod, alloc, f)) return;
@@ -2416,6 +2520,10 @@ static VkResult create_with_pc(PFN_vkCreateGraphicsPipelines f, VkDevice device,
     int guard, has = 0;
     memset(&fb, 0, sizeof fb);
     if (fb_out) *fb_out = 0;
+    if (htl_bbport() && bbm_psb_stage(device, ci)) { /* BBPort: a session-bound vertex shader - neither pipelines.bin nor a binary-v1 file */
+        if (kind != PCK_ORIG) bbm_nodisk_note(0);
+        return f(device, cache, 1, ci, alloc, out);
+    }
     if (!alloc && kind != PCK_ORIG && ht_disk_pipe(device,f,ci,out,&r)) return r;
     if (!pc) return f(device, cache, 1, ci, alloc, out);
     for (x = (const VkBaseInStructure*)ci->pNext, guard = 0; x && guard < 32; x = x->pNext, guard++)
@@ -2522,7 +2630,7 @@ static void make_pairs(int via, DevEnt* e, VkDevice device, VkPipelineCache cach
                         size_t mw = 0;
                         HtEPatchInfo inf;
                         char mwhy[200];
-                        const int rc = hte_patch_ex(code, bytes / 4u, e->addr, HTE_VAR_MAGENTA, &mc, &mw, &inf, mwhy, sizeof mwhy);
+                        const int rc = bbm_hte_patch(code, bytes / 4u, e->addr, HTE_VAR_MAGENTA, &mc, &mw, &inf, mwhy, sizeof mwhy); /* BBPort: = hte_patch_ex outside bbport mode */
                         if (rc == HTE_PATCHED) {
                             VkShaderModule mm = VK_NULL_HANDLE;
                             mi.codeSize = mw * 4u;
@@ -2595,7 +2703,7 @@ static VkResult async_create(int via, DevEnt* e, VkDevice device, VkPipelineCach
         QueryPerformanceFrequency(&qf);
         msA = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
     } else {
-        VkPipelineCache pc = pc_cache(device);
+        VkPipelineCache pc = htl_bbport() && bbm_psb_any(device, count, cis) ? VK_NULL_HANDLE : pc_cache(device); /* BBPort: as create_with_pc */
         r = f(device, pc ? pc : cache, count, cis, alloc, pipes);
         if (pc && r == VK_SUCCESS) for (i = 0; i < count; i++) pc_note(PCK_ORIG, 0, 0.0);
     }
@@ -2632,7 +2740,7 @@ static VkResult async_create(int via, DevEnt* e, VkDevice device, VkPipelineCach
                 if (oc) {
                     HtEPatchInfo inf;
                     char mwhy[200];
-                    if (hte_patch_ex(oc, ob / 4u, e->addr, HTE_VAR_MAGENTA, &mcode, &mwords, &inf, mwhy, sizeof mwhy) != HTE_PATCHED) {
+                    if (bbm_hte_patch(oc, ob / 4u, e->addr, HTE_VAR_MAGENTA, &mcode, &mwords, &inf, mwhy, sizeof mwhy) != HTE_PATCHED) { /* BBPort: = hte_patch_ex outside bbport mode */
                         hte_free(mcode);
                         mcode = NULL;
                         htlog_printf("[h1] pair %08x: the magenta variant was refused (%s): the original is bound in Tint too", HTE_FAM[fam].hash, mwhy);
@@ -2679,17 +2787,26 @@ static VkResult async_create(int via, DevEnt* e, VkDevice device, VkPipelineCach
                 else InterlockedIncrement(&g_n_vs_nomark);
             }
         }
+        if (htl_bbport()) { /* BBPort: the form of this copy (for a driver refusal) and whether its vertex shader is session-bound */
+            in.form = hbp_ps_loc7(pcode, pbytes / 4u);
+            in.nodisk = bbm_psb_stage(device, &cis[i]);
+            if (in.nodisk) bbm_nodisk_note(hash);
+        }
         /* the rule (decided from the feedback): the original was a hit of the DLL's cache and fast -> the patched copy was saved with it:
          * made here at once (no dry frames). A copy made at once that takes > 20 ms counts as a wrong guess; 3 of them end the rule. */
         /* + no job of this shader may still be running in this run (then the original's hit came from this run, not from the file) */
-        now = count == 1 && g_synchit && (fbA & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) &&
+        /* BBPort: never in bbport mode either - with the cache on, a hit of HT's pipelines.bin would send the restore (or, when the
+         * .bin files are missing, a compile) to bbport's own pipeline build threads; there every copy stays on HT's background threads */
+        now = !htl_bbport() && count == 1 && g_synchit && (fbA & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) &&
               (fbA & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) && msA < 10.0 && as_hash_state(hash) != 1;
         {
             LARGE_INTEGER q0, q1, qf;
             QueryPerformanceCounter(&q0);
             /* Only an empty cache before the first watched draw may delay early creation.
              * After the first draw, newly discovered pipelines follow the existing async policy. */
-            int preparing = e && disk_first_batch(e->disk) && as_before_first_draw();
+            /* BBPort: never in bbport mode - bbport calls vkCreateGraphicsPipelines from up to 16 preload threads; there the first batch
+             * stays on HT's background threads (the shape used with the cache off) */
+            int preparing = e && !htl_bbport() && disk_first_batch(e->disk) && as_before_first_draw();
             tracked = as_submit(&in, preparing || now, &fns, why, (int)sizeof why);
             QueryPerformanceCounter(&q1);
             QueryPerformanceFrequency(&qf);
@@ -2740,8 +2857,11 @@ static VkResult create_graphics_pipelines_core(int via, VkDevice device, VkPipel
                     if (cis[0].pStages[k0].stage == VK_SHADER_STAGE_FRAGMENT_BIT) fam = em_find(device, cis[0].pStages[k0].module, NULL);
                 r = create_with_pc(f, device, cache, &cis[0], &pipes[0], fam >= 0 ? PCK_ENEMY : PCK_FLOOR, NULL, alloc);
             } else {
+                if (htl_bbport() && bbm_psb_any(device, count, cis)) r = f(device, cache, count, cis, alloc, pipes); /* BBPort: as create_with_pc */
+                else {
                 r = f(device, pc_cache(device), count, cis, alloc, pipes);
                 if (r == VK_SUCCESS) for (i0 = 0; i0 < count; i0++) pc_note(PCK_FLOOR, 0, 0.0);
+                }
             }
         } else r = f(device, cache, count, cis, alloc, pipes);
         QueryPerformanceCounter(&q1);
@@ -2811,7 +2931,7 @@ static VkResult create_graphics_pipelines_core(int via, VkDevice device, VkPipel
                         mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
                         mi.codeSize = bytes;
                         mi.pCode = code;
-                        if (csm(device, &mi, NULL, &tmp[k]) == VK_SUCCESS) { st[k].module = tmp[k]; patched_here = 1; hs = h; bad_add(h); }
+                        if (csm(device, &mi, NULL, &tmp[k]) == VK_SUCCESS) { st[k].module = tmp[k]; patched_here = 1; hs = h; if (htl_bbport()) bad_add_f(h, hbp_ps_loc7(code, bytes / 4u)); else bad_add(h); } /* BBPort: bbport = hash + form */
                         else made = 0;
                         HeapFree(GetProcessHeap(), 0, code);
                     }

@@ -20,7 +20,7 @@ BEGIN
 #ifdef HT20_TEST_FAKEGPU
    VALUE "FileDescription", "TEST BUILD - fake GPU - not for release"
 #else
-   VALUE "FileDescription", "Hunter's Tempest for shadPS4 and Lantern"
+   VALUE "FileDescription", "Hunter's Tempest for BBPort"
 #endif
    VALUE "FileVersion", HT20_VERSION_DISPLAY
    VALUE "InternalName", "version.dll"

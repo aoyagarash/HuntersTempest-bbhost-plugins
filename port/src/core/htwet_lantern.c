@@ -24,6 +24,9 @@ static HtlLogFn g_log;
 
 void htl_set_mode(int lantern) { InterlockedExchange(&g_mode, lantern ? 1 : 0); }
 int htl_mode(void) { return g_mode != 0; }
+static volatile LONG g_bbport; /* BBPort */
+void htl_set_bbport(int on) { InterlockedExchange(&g_bbport, on ? 1 : 0); }
+int htl_bbport(void) { return g_bbport != 0; }
 
 static void logf_(const char* fmt, ...)
 {
@@ -96,6 +99,79 @@ static int lantern_markers(const wchar_t* exe_dir, char* why, int cap)
     return 0;
 }
 
+/* BBPort: bbport's own files beside the bin folder (a packaged port: <port>\run.py, <port>\bbport.ini, <port>\bbport-files.json) */
+static int bbport_markers(const wchar_t* exe_dir, char* why, int cap)
+{
+    wchar_t p[1100];
+    if (!wcat2(p, 1100, exe_dir, L"\\..\\run.py") || !file_exists(p)) return 0;
+    if (wcat2(p, 1100, exe_dir, L"\\..\\bbport.ini") && file_exists(p)) { put(why, cap, "..\\run.py and ..\\bbport.ini"); return 1; }
+    if (wcat2(p, 1100, exe_dir, L"\\..\\bbport-files.json") && file_exists(p)) { put(why, cap, "..\\run.py and ..\\bbport-files.json"); return 1; }
+    return 0;
+}
+
+/* BBPort: one environment variable into v (cap wide chars). 0 = not set, 1 = set (v = its value; "" when empty or longer than cap) */
+static int env_get(const wchar_t* name, wchar_t* v, DWORD cap)
+{
+    DWORD n;
+    v[0] = 0;
+    SetLastError(ERROR_SUCCESS);
+    n = GetEnvironmentVariableW(name, v, cap);
+    if (n == 0) { v[0] = 0; return GetLastError() != ERROR_ENVVAR_NOT_FOUND; }
+    if (n >= cap) { v[0] = 0; return 2; } /* set, too long to be one of the short values compared below */
+    return 1;
+}
+static int weq_ci(const wchar_t* a, const wchar_t* b)
+{
+    while (*a && wlow(*a) == wlow(*b)) { a++; b++; }
+    return wlow(*a) == wlow(*b);
+}
+
+int htl_bbport_online(char* why, int cap)
+{
+    wchar_t v[64];
+    int s;
+    if (why && cap > 0) why[0] = 0;
+    /* BBPort: the engine itself goes online for more values than "1" (it looks at the first character: '1', 'y', 't'). HT stays
+     * on only for the values that plainly mean offline (empty, 0, off, false, no); every other value, also one too long to compare,
+     * is taken as online. */
+    s = env_get(L"BB_ONLINE", v, 64);
+    if (s == 1 && v[0] == L'1' && !v[1]) { put(why, cap, "BB_ONLINE=1 (an online launch)"); return 1; }
+    if (s == 2 || (s == 1 && v[0] && !weq_ci(v, L"0") && !weq_ci(v, L"off") && !weq_ci(v, L"false") && !weq_ci(v, L"no"))) {
+        put(why, cap, "BB_ONLINE is set to a value that is not plainly offline (taken as an online launch)");
+        return 1;
+    }
+    if (env_get(L"BBSC_EMULATOR", v, 64)) { put(why, cap, "BBSC_EMULATOR is set (Bloodborne Seamless Co-op)"); return 1; }
+    s = env_get(L"BB_PARTY", v, 64);
+    if (s == 2 || (s == 1 && v[0] && !weq_ci(v, L"0") && !weq_ci(v, L"off") && !weq_ci(v, L"false") && !weq_ci(v, L"no"))) {
+        put(why, cap, "BB_PARTY is on (a party co-op launch)");
+        return 1;
+    }
+    s = env_get(L"SHADPS4_BLOODBORNE_SEAMLESS_COOP", v, 64);
+    if (s == 1 && v[0] == L'1' && !v[1]) {
+        put(why, cap, "SHADPS4_BLOODBORNE_SEAMLESS_COOP=1 (seamless co-op)");
+        return 1;
+    }
+    if (s == 2 || (s == 1 && v[0] && !weq_ci(v, L"0") && !weq_ci(v, L"off") && !weq_ci(v, L"false") && !weq_ci(v, L"no"))) { /* BBPort */
+        put(why, cap, "SHADPS4_BLOODBORNE_SEAMLESS_COOP is set to a value that is not plainly off (taken as seamless co-op)");
+        return 1;
+    }
+    { /* BBPort: BB_PROBE names the program the launcher starts in place of the engine; classic Seamless Co-op puts its own
+       * launcher there and bbport's scripts treat that as online. A value whose file name is not bb-probe.exe, or one too long to
+       * read, is taken as a co-op launch. */
+        wchar_t pb[1024];
+        const wchar_t* base = pb;
+        const wchar_t* q;
+        s = env_get(L"BB_PROBE", pb, 1024);
+        for (q = pb; *q; q++)
+            if (*q == L'\\' || *q == L'/') base = q + 1;
+        if (s == 2 || (s == 1 && pb[0] && !weq_ci(base, L"bb-probe.exe"))) {
+            put(why, cap, "BB_PROBE names another program than bb-probe.exe (taken as a co-op launch)");
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int htl_host_of(const wchar_t* exe_path, char* why, int cap)
 {
     static wchar_t dir[1024];
@@ -119,6 +195,10 @@ int htl_host_of(const wchar_t* exe_path, char* why, int cap)
         }
         put(why, cap, "ht_e2e_host.exe (shadPS4 test host)");
         return HTL_HOST_SHADPS4;
+    }
+    if (name_in_list(base, L"bb-probe.exe") && bbport_markers(dir, mw, (int)sizeof mw)) { /* BBPort: bbport first (its marker files are its own) */
+        _snprintf_s(why, (size_t)cap, _TRUNCATE, "bbport (%s)", mw);
+        return HTL_HOST_BBPORT;
     }
     if (name_in_list(base, HTL_LANTERN_EXES)) {
         if (lantern_markers(dir, mw, (int)sizeof mw)) {

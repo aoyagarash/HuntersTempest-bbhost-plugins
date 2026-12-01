@@ -57,7 +57,7 @@ static unsigned eye_source(Module *m,const uint32_t *p,uint32_t f32,uint32_t *ey
     if(k!=183 && k!=187 && k!=191)return 0;
     *eye=bc[2];*cb=ac[3];*off=o;return 1+(k-183)/4;
 }
-static int splice(const uint32_t *w,size_t n,int vertex,uint32_t **out,size_t *nout,uint32_t *ev,uint32_t *wv,char *why,size_t cap) {
+static int splice(const uint32_t *w,size_t n,int vertex,unsigned flags,uint32_t **out,size_t *nout,uint32_t *ev,uint32_t *wv,char *why,size_t cap) {
     if(out)*out=NULL;
     if(nout)*nout=0;
     if(!w||!out||!nout||n<6||n>0x400000u||w[0]!=0x07230203u||w[3]<2||w[3]>0x400000u)
@@ -105,6 +105,7 @@ static int splice(const uint32_t *w,size_t n,int vertex,uint32_t **out,size_t *n
         if(vertex && v.builtin==1){if(pos)goto fail;pos=id;}
     }
     uint32_t eye[3]={0},world[3]={0},block=0,common_block=0,common_cb=0,common_off=0;
+    int late=0; /* BBPort HTB2_LATE_POSITION: the one later Position store was passed over (never set with flags 0) */
     if(vertex){
         if(!pos){err="missing vertex Position output";goto fail;}
         for(size_t i=func;i<n;){
@@ -121,7 +122,14 @@ static int splice(const uint32_t *w,size_t n,int vertex,uint32_t **out,size_t *n
             if(op==Store){
                 const uint32_t *ac=definition(&m,p[1],Access);
                 if(p[1]==pos||(ac&&ac[3]==pos)){
-                    if(!block||(common_block&&block!=common_block)){err="Position block mismatch";goto fail;}
+                    if(late){err="a Position store behind the late Position store";goto fail;}
+                    if(!block||(common_block&&block!=common_block)){
+                        /* BBPort: flags 0 = as before. HTB2_LATE_POSITION: after the three world / eye OpFSub and at least one Position
+                         * store were found in ONE block, one plain OpStore to the Position variable itself directly in front of
+                         * OpReturn in another block is passed over (store_end stays in the world / eye block) */
+                        if((flags&HTB2_LATE_POSITION)&&block&&store_end&&eye[0]&&eye[1]&&eye[2]&&p[1]==pos&&wc==3&&
+                           i+wc<n&&w[i+wc]==((1u<<16)|253u)){late=1;i+=wc;continue;}
+                        err="Position block mismatch";goto fail;}
                     common_block=block;store_end=i+wc;
                 }
             }
@@ -166,13 +174,16 @@ static int splice(const uint32_t *w,size_t n,int vertex,uint32_t **out,size_t *n
 fail:
     HeapFree(GetProcessHeap(),0,m.nodes);return failed(why,cap,err);
 }
-int ht20_b2_vs(uint64_t hash,const uint32_t *w,size_t n,uint32_t **o,size_t *no,char *why,size_t cap){
+int ht20_b2_vs_ex(uint64_t hash,const uint32_t *w,size_t n,unsigned flags,uint32_t **o,size_t *no,char *why,size_t cap){
     if(o)*o=NULL;if(no)*no=0;
     if(hash!=0x3eaa5555u&&hash!=0xbc03d90cu)return failed(why,cap,"unrecognized grass VS");
-    return splice(w,n,1,o,no,NULL,NULL,why,cap);
+    return splice(w,n,1,flags,o,no,NULL,NULL,why,cap);
+}
+int ht20_b2_vs(uint64_t hash,const uint32_t *w,size_t n,uint32_t **o,size_t *no,char *why,size_t cap){
+    return ht20_b2_vs_ex(hash,w,n,0u,o,no,why,cap); /* BBPort: flags 0 = exactly the function as it was */
 }
 int ht20_b2_inputs(const uint32_t *w,size_t n,uint32_t **o,size_t *no,uint32_t *eye,uint32_t *world,char *why,size_t cap){
-    return splice(w,n,0,o,no,eye,world,why,cap);
+    return splice(w,n,0,0u,o,no,eye,world,why,cap);
 }
 uint64_t ht20_b2_template_fnv(uint64_t seed){
     const unsigned words[]={2,0x3eaa5555u,0xbc03d90cu,HTB2_EYE_LOCATION,Flat,HTB2_WORLD_LOCATION,183,187,191,Construct,Store,0x3f800000u};

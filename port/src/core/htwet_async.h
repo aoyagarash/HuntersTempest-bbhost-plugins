@@ -53,6 +53,9 @@ typedef struct HtAsJobIn {
     const uint32_t* vcode;
     size_t vbytes;
     uint64_t grass_hash; /* B2 requires both replacement stages. */
+    /* BBPort (set only in bbport mode; 0 everywhere else = the behaviour without the form) */
+    int form;   /* 1 = the object-motion form of this hash: a driver refusal is reported with it (as_take_refused_f) */
+    int nodisk; /* 1 = the vertex shader is session-bound: this copy uses neither HT's pipeline cache nor its binary files */
 } HtAsJobIn;
 
 void as_cfg(int on, int threads);
@@ -73,6 +76,8 @@ int as_module_destroy(VkDevice dev, VkShaderModule mod, const VkAllocationCallba
 int as_pending(void);
 /* a hash whose patched pipeline the driver refused (the caller adds it to its refusal list); returns 0 when none */
 uint32_t as_take_refused(void);
+/* BBPort: the same, + *motion = the job's form (HtAsJobIn.form) */
+uint32_t as_take_refused_f(int* motion);
 /* the jobs of a shader hash in this run: 0 none, 1 one is not finished yet, 2 finished (ok) */
 int as_hash_state(uint32_t hash);
 /* the 1 s line */
