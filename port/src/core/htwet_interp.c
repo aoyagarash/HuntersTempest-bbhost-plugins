@@ -16,6 +16,7 @@
 #define OP_CompositeConstruct 80u
 #define OP_FSub 131u
 #define OP_FMul 133u
+#define OP_Phi 245u /* HT 2.0.1 */
 #define GLSL_Fma 50u
 #define GLSL_InterpolateAtCentroid 76u
 #define GLSL_InterpolateAtSample 77u
@@ -141,6 +142,29 @@ static void walk(const HtiMod* M, uint32_t id, Walk* W, uint64_t* h, uint32_t de
     W->at[W->n++] = M->def[id];
 }
 
+/* HT 2.0.1 (NVIDIA POM floors 053bbf3b / 08ccd4c7): Lantern 0.9.43's lifter on NVIDIA (effect_pom_cavity off, the lift form)
+ * carries the barycentric weights through the merge block of the parallax branch:
+ *   %I = OpPhi %f32 %x %b1 %x %b2   (every incoming value the same id %x = CompositeExtract(Load BaryCoordKHR), 1 / 2)
+ * so the phi IS %x. Only an id the caller's table does not define is looked up (the floor patcher records no OpPhi; the enemy
+ * patcher records every id and is left as before), one level, f32 only. Anything else (different incoming values, another type,
+ * no OpPhi) returns id unchanged and is refused as before. */
+static uint32_t same_phi(const HtiMod* M, uint32_t id)
+{
+    uint32_t at, wc, i;
+    if (!id || id >= M->bound || M->def[id]) return id;
+    for (at = M->fn_at; at < M->n; at += wc) {
+        const uint32_t* x = M->w + at;
+        wc = WCW(x);
+        if (!wc || wc > M->n - at) break;
+        if (OPW(x) != OP_Phi || wc < 3u || x[2] != id) continue;
+        if (wc < 5u || ((wc - 3u) & 1u) || x[1] != M->t_f32 || x[3] == id) return id;
+        for (i = 5; i < wc; i += 2)
+            if (x[i] != x[3]) return id;
+        return x[3];
+    }
+    return id;
+}
+
 #define FAILP(...) do { if (why && why_n) _snprintf_s(why, why_n, _TRUNCATE, __VA_ARGS__); return 0; } while (0)
 
 int hti_plan(const HtiMod* M, uint32_t var, uint32_t ix, HtiPlan* p, char* why, size_t why_n)
@@ -173,8 +197,8 @@ int hti_plan(const HtiMod* M, uint32_t var, uint32_t ix, HtiPlan* p, char* why, 
         if (kk == 3u || (refk != 3u && kk < refk)) {
             refk = kk;
             ref_at = at;
-            refI = f1[6];
-            refJ = f2[6];
+            refI = same_phi(M, f1[6]); /* HT 2.0.1 */
+            refJ = same_phi(M, f2[6]);
             ref_s1 = s1[2];
             ref_f1 = f1[2];
             ref_pt = pt;
@@ -206,9 +230,9 @@ int hti_plan(const HtiMod* M, uint32_t var, uint32_t ix, HtiPlan* p, char* why, 
             uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0xcbf29ce484222325ull;
             memset(&W, 0, sizeof W);
             W.budget = MAX_TREE;
-            walk(M, f1[6], &W, &h1, 0);
+            walk(M, same_phi(M, f1[6]), &W, &h1, 0); /* HT 2.0.1 */
             W.budget = MAX_TREE;
-            walk(M, f2[6], &W, &h2, 0);
+            walk(M, same_phi(M, f2[6]), &W, &h2, 0);
             if (W.bad) bad_tree = 1;
             else if (h1 != hI || h2 != hJ) two = 1;
         }

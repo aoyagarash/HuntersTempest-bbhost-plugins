@@ -2,7 +2,7 @@
 /* The version used by the window, startup log, pipeline-cache ID and PE resource. */
 #define HT20_MAJOR 2
 #define HT20_MINOR 0
-#define HT20_PATCH 0
+#define HT20_PATCH 1
 #define HT20_DEVELOPMENT_NAME "w017L"
 #define HT20_STRING1(v) #v
 #define HT20_STRING(v) HT20_STRING1(v)

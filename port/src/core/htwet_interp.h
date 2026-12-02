@@ -4,7 +4,8 @@
  *   %var = OpVariable Pointer(Input, OpTypeArray(v4, 3)) Input   decorated PerVertexKHR (shadPS4 names it fs_in_attr<i>_p)
  * and compute GCN's V_INTERP_P1 / P2 by hand:
  *   F1 = Fma(FSub(L(1,k), L(0,k)), I, L(0,k));  F2 = Fma(FSub(L(2,k), L(0,k)), J, F1),  L(v,k) = Load f32 (AccessChain(var, v, k))
- * with I / J from the BaryCoordKHR built-in (CompositeExtract 1 / 2 of its load, or InterpolateAt*). F2 is the value the game
+ * with I / J from the BaryCoordKHR built-in (CompositeExtract 1 / 2 of its load, or InterpolateAt*; HT 2.0.1: or an OpPhi the
+ * caller's table does not define whose incoming values are all that one id, as Lantern's NV lift of the POM floors). F2 is the value the game
  * uses where the AMD form loads AccessChain(var, k).
  * hti_plan reads the module's own chains (whitelisted shapes only, else a refusal with the reason) and hti_emit rebuilds the
  * template's "OpLoad v4 %r <var>" as the same per-component formula + OpCompositeConstruct %r. Pure functions, no allocation. */
