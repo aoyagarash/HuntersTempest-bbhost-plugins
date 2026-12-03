@@ -11,6 +11,7 @@
 #include "htwet_epatch.h"
 #include "htwet_vmark.h" /* HTL-DRY: HTV_MARK_HASH */
 #include "htwet_pomrev.h" /* r2: Lantern's POM edit reverted (C2) */
+#include "htwet_cldist.h" /* HT 2.0.1: Lantern's NVIDIA clip-distance emulation named as shadPS4's (htcl_fs decides) */
 
 #ifndef HTL_LANTERN_EXES
 #define HTL_LANTERN_EXES L"bb-probe.exe" /* test builds may give another list (";" separated) with /DHTL_LANTERN_EXES=... */
@@ -497,6 +498,122 @@ static int cmp_k3(const void* x, const void* y)
     return 0;
 }
 
+/* HT 2.0.1: Lantern's NVIDIA clip-distance emulation (its lifter, NVIDIA driver only: an unnamed float4 Input at Location 0 read only by
+ * four discards = OpDemoteToHelperInvocation at the top of the entry block, the game's inputs one Location up) is the same shape as
+ * shadPS4's (htwet_cldist.h). A copy whose candidate is named "cldist_attr0" is kept only when htcl_fs, the patchers' own detector,
+ * recognises it on that copy: then the r2 F5 path handles it. 1 = recognised. */
+static int clip_named_ok(const uint32_t* o, size_t on, uint32_t clip)
+{
+    size_t i, fn = 0;
+    uint32_t v = 0, reg = 0;
+    if (on < 6 || on > 0xffffffffu) return 0;
+    for (i = 5; i < on;) {
+        const uint32_t wc = o[i] >> 16, op = o[i] & 0xffffu;
+        if (!wc || wc > on - i) return 0;
+        if (op == 54u && !fn) fn = i;
+        else if (op == 248u && fn) return htcl_fs(o, (uint32_t)on, (uint32_t)i, &v, &reg, NULL, 0) == 1 && v == clip;
+        i += wc;
+    }
+    return 0;
+}
+
+/* HT 2.0.1: the VS twin of clip_named_ok: the named copy is kept only when htcl_vs (the F5 detector htv_mark_ex uses) recognises it. */
+static int vclip_named_ok(const uint32_t* o, size_t on, uint32_t vclip)
+{
+    uint32_t v = 0;
+    if (on < 6 || on > 0xffffffffu) return 0;
+    return htcl_vs(o, (uint32_t)on, &v, NULL, 0) == 1 && v == vclip;
+}
+
+/* HT 2.0.1: the dry-mark VS (HTV_MARK_HASH) in Lantern's NVIDIA clip-distance emulation (lift_stage.cpp 0.9.42 StoreClipDistance :484-498,
+ * ExportAttr :571): an unnamed float4 Output at Location 0 with no initializer and no other decoration, written only through
+ * OpAccessChain(that output, constant 0..3) + one OpStore of a computed value each (never read, never a constant: the game's own
+ * out_attr0 always stores the literal 0.0 into .w, so its plain form never matches), at most one pointer per component; the game's
+ * outputs one Location up (exactly one float4 Output at Location 1 = out_attr0). V = the one Output at Location 0. 1 = that shape. */
+static int vs_clip_shape(const uint32_t* w, size_t n, uint32_t bound, uint32_t V)
+{
+    HANDLE hp = GetProcessHeap();
+    uint32_t* def = (uint32_t*)HeapAlloc(hp, HEAP_ZERO_MEMORY, (size_t)bound * 4u);
+    uint32_t ac[4], comp_seen = 0, nac = 0, nst[4] = {0, 0, 0, 0}, nd = 0, fn = 0, k;
+    size_t i;
+    int ok = 0;
+    if (!def) return 0;
+    for (i = 5; i < n;) { /* word offsets of the types, constants, undefs and variables */
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || wc > n - i) goto done;
+        if (op >= 19u && op <= 39u && wc >= 2 && w[i + 1] < bound) def[w[i + 1]] = (uint32_t)i;
+        if ((op == 1u || (op >= 41u && op <= 52u) || op == 59u) && wc >= 3 && w[i + 2] < bound) def[w[i + 2]] = (uint32_t)i;
+        i += wc;
+    }
+    { /* V: OpVariable %ptr Output, no initializer; %ptr = Output pointer to a float4 */
+        const uint32_t vd = V < bound ? def[V] : 0u;
+        const uint32_t* pt;
+        const uint32_t* vt;
+        const uint32_t* ft;
+        if (!vd || (w[vd] & 0xffffu) != 59u || (w[vd] >> 16) != 4u || w[vd + 3] != 3u) goto done;
+        pt = w[vd + 1] < bound && def[w[vd + 1]] ? w + def[w[vd + 1]] : NULL;
+        if (!pt || (pt[0] & 0xffffu) != 32u || (pt[0] >> 16) != 4u || pt[2] != 3u) goto done;
+        vt = pt[3] < bound && def[pt[3]] ? w + def[pt[3]] : NULL;
+        if (!vt || (vt[0] & 0xffffu) != 23u || (vt[0] >> 16) != 4u || vt[3] != 4u) goto done;
+        ft = vt[2] < bound && def[vt[2]] ? w + def[vt[2]] : NULL;
+        if (!ft || (ft[0] & 0xffffu) != 22u || (ft[0] >> 16) != 3u || ft[2] != 32u) goto done;
+    }
+    for (i = 5; i < n; i += w[i] >> 16) { /* every use of V */
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        uint32_t j;
+        if (op == 54u && !fn) fn = (uint32_t)i;
+        if (op == 5u || op == 15u || (size_t)def[V] == i) continue; /* OpName / OpEntryPoint interface / its definition */
+        if ((op == 71u || op == 332u || op == 5632u || op == 72u) && wc >= 2 && w[i + 1] == V) {
+            nd += (op == 71u && wc == 4u && w[i + 2] == 30u && w[i + 3] == 0u) ? 1u : 2u; /* Location 0 alone */
+            continue;
+        }
+        for (j = 1; j < wc; j++) {
+            const uint32_t* c;
+            uint32_t cv;
+            if (w[i + j] != V) continue;
+            if (op != 65u || wc != 5u || j != 3u || !fn || nac >= 4u) goto done; /* only OpAccessChain %p V %k in the function */
+            c = w[i + 4] < bound && def[w[i + 4]] ? w + def[w[i + 4]] : NULL;
+            if (!c || (c[0] & 0xffffu) != 43u || (c[0] >> 16) != 4u) goto done; /* the component is an OpConstant ... */
+            {
+                const uint32_t* it = c[1] < bound && def[c[1]] ? w + def[c[1]] : NULL;
+                if (!it || (it[0] & 0xffffu) != 21u || it[2] != 32u) goto done; /* ... of a 32-bit integer type */
+            }
+            cv = c[3];
+            if (cv > 3u || (comp_seen & (1u << cv))) goto done; /* 0..3, one pointer per component */
+            {
+                const uint32_t* pt = w[i + 1] < bound && def[w[i + 1]] ? w + def[w[i + 1]] : NULL;
+                const uint32_t* ft = pt && (pt[0] & 0xffffu) == 32u && (pt[0] >> 16) == 4u && pt[2] == 3u && pt[3] < bound && def[pt[3]] ? w + def[pt[3]] : NULL;
+                if (!ft || (ft[0] & 0xffffu) != 22u || ft[2] != 32u) goto done; /* an Output float pointer */
+            }
+            comp_seen |= 1u << cv;
+            ac[nac++] = w[i + 2];
+        }
+    }
+    if (nd != 1u || !nac) goto done;
+    for (i = 5; i < n; i += w[i] >> 16) { /* every use of the pointers: one OpStore each, of a computed value */
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        uint32_t j;
+        if (op == 5u) continue;
+        for (j = 1; j < wc; j++)
+            for (k = 0; k < nac; k++) {
+                if (w[i + j] != ac[k]) continue;
+                if (op == 65u && j == 2u) continue; /* its own OpAccessChain */
+                if (op != 62u || wc != 3u || j != 1u) goto done;
+                {
+                    const uint32_t v = w[i + 2], d = v < bound ? def[v] : 0u;
+                    if (d && ((w[d] & 0xffffu) == 1u || ((w[d] & 0xffffu) >= 41u && (w[d] & 0xffffu) <= 52u) || (w[d] & 0xffffu) == 59u)) goto done;
+                }
+                nst[k]++;
+            }
+    }
+    for (k = 0; k < nac; k++)
+        if (nst[k] != 1u) goto done;
+    ok = 1;
+done:
+    HeapFree(hp, 0, def);
+    return ok;
+}
+
 int htl_normalize(const uint32_t* w, size_t n, uint64_t hash, uint32_t** out, size_t* out_words)
 {
     HANDLE hp = GetProcessHeap();
@@ -506,6 +623,9 @@ int htl_normalize(const uint32_t* w, size_t n, uint64_t hash, uint32_t** out, si
     size_t i, nvar = 0, nret = 0, ocap, on = 0, nn = 0, namecap;
     long long last_cap = -1, last_em = -1, first_int = -1;
     int has_int64 = 0, has_u64 = 0, has_names = 0, ok = 0;
+    uint32_t clip = 0, n_ep = 0, ep_model = 0xffffffffu; /* HT 2.0.1: the clip-emulation candidate (0 = none: today's naming) */
+    uint32_t vclip = 0, vout0 = 0; /* HT 2.0.1: the dry-mark VS's clip-emulation output (0 = none: today's naming) and its out_attr0 */
+    int cap_demote = 0;
     *out = NULL;
     *out_words = 0;
     if (!w || n < 6 || w[0] != 0x07230203u || w[3] < 2u || w[3] > 4u * 1024u * 1024u) return 0;
@@ -521,8 +641,15 @@ int htl_normalize(const uint32_t* w, size_t n, uint64_t hash, uint32_t** out, si
         const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
         if (!wc || wc > n - i) goto done;
         switch (op) {
-        case 17: last_cap = (long long)i; if (wc >= 2 && w[i + 1] == 11u) has_int64 = 1; break;
-        case 15: case 16: case 331: last_em = (long long)i; break;
+        case 17:
+            last_cap = (long long)i;
+            if (wc >= 2 && w[i + 1] == 11u) has_int64 = 1;
+            if (wc >= 2 && w[i + 1] == 5379u) cap_demote = 1; /* HT 2.0.1: DemoteToHelperInvocation */
+            break;
+        case 15: case 16: case 331:
+            last_em = (long long)i;
+            if (op == 15u && wc >= 2) { n_ep++; ep_model = w[i + 1]; } /* HT 2.0.1 */
+            break;
         case 5: has_names = 1; break;
         case 21: if (first_int < 0) first_int = (long long)i; if (wc >= 3 && w[i + 2] == 64u) has_u64 = 1; break;
         case 71:
@@ -547,18 +674,47 @@ int htl_normalize(const uint32_t* w, size_t n, uint64_t hash, uint32_t** out, si
     names = (uint32_t*)HeapAlloc(hp, 0, namecap * 4u);
     srt = (Key3*)HeapAlloc(hp, 0, (nvar + 1u) * sizeof(Key3));
     if (!names || !srt) goto done;
+    if (!has_names && n_ep == 1u && ep_model == 4u && cap_demote) { /* HT 2.0.1: a fragment shader with demote: its one Input at Location 0 */
+        size_t k, n0 = 0;
+        for (k = 0; k < nvar; k++)
+            if (vars[k].sc == 1u && vars[k].id < bound && loc[vars[k].id] == 1u) { clip = vars[k].id; n0++; }
+        if (n0 != 1u) clip = 0;
+    }
+    if (!has_names && n_ep == 1u && ep_model == 0u && hash == (uint64_t)HTV_MARK_HASH) { /* HT 2.0.1: the dry-mark VS: its Location 0 / 1 outputs */
+        size_t k, n0 = 0, n1 = 0;
+        uint32_t c0 = 0, c1 = 0;
+        for (k = 0; k < nvar; k++)
+            if (vars[k].sc == 3u && vars[k].id < bound) {
+                if (loc[vars[k].id] == 1u) { c0 = vars[k].id; n0++; }
+                else if (loc[vars[k].id] == 2u) { c1 = vars[k].id; n1++; }
+            }
+        if (n0 == 1u && n1 == 1u && vs_clip_shape(w, n, bound, c0)) { vclip = c0; vout0 = c1; }
+    }
+retry: /* HT 2.0.1: once more with clip = 0 (today's naming) when htcl_fs does not recognise the named copy (HT 2.0.1: or htcl_vs, vclip = 0) */
     if (!has_names) {
         size_t k, m = 0, r;
+        unsigned ri = 0; /* HT 2.0.1: the rank among the game's inputs (= r without a clip candidate) */
         char nm[32];
         for (k = 0; k < nvar; k++)
             if (vars[k].sc == 1u && vars[k].id < bound && loc[vars[k].id]) { srt[m].a = loc[vars[k].id] - 1u; srt[m].b = vars[k].id; srt[m].c = 0; m++; }
         qsort(srt, m, sizeof(Key3), cmp_k3);
         for (r = 0; r < m; r++) {
             size_t sw;
-            _snprintf_s(nm, sizeof nm, _TRUNCATE, "fs_in_attr%u", (unsigned)r);
+            if (clip && srt[r].b == clip) strcpy_s(nm, sizeof nm, "cldist_attr0"); /* HT 2.0.1 */
+            else _snprintf_s(nm, sizeof nm, _TRUNCATE, "fs_in_attr%u", ri++);
             sw = enc_str(names + nn + 2, nm);
             names[nn] = ((uint32_t)(sw + 2u) << 16) | 5u;
             names[nn + 1] = srt[r].b;
+            nn += sw + 2u;
+        }
+        if (vclip) { /* HT 2.0.1: shadPS4's names for the emulation output and the game's out_attr0 (htwet_vmark.c's r2 F5 path reads them) */
+            size_t sw = enc_str(names + nn + 2, "cldist_attr0");
+            names[nn] = ((uint32_t)(sw + 2u) << 16) | 5u;
+            names[nn + 1] = vclip;
+            nn += sw + 2u;
+            sw = enc_str(names + nn + 2, "out_attr0");
+            names[nn] = ((uint32_t)(sw + 2u) << 16) | 5u;
+            names[nn + 1] = vout0;
             nn += sw + 2u;
         }
         for (k = 0, m = 0; k < nvar; k++)
@@ -617,6 +773,17 @@ int htl_normalize(const uint32_t* w, size_t n, uint64_t hash, uint32_t** out, si
         i += wc;
     }
     o[3] = bound;
+    if ((clip && !clip_named_ok(o, on, clip)) || (vclip && !vclip_named_ok(o, on, vclip))) { /* HT 2.0.1: not the emulation: today's names */
+        HeapFree(hp, 0, o);
+        o = NULL;
+        clip = 0;
+        vclip = 0; /* HT 2.0.1 */
+        vout0 = 0;
+        nn = 0;
+        on = 0;
+        bound = w[3];
+        goto retry;
+    }
     *out = o;
     *out_words = on;
     o = NULL;

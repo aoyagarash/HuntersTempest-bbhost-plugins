@@ -68,7 +68,14 @@ int htl_identify(const uint32_t* code, size_t words, int allow_m2, uint64_t* has
 uint64_t htl_sig(const uint32_t* code, size_t words); /* M2 key (0 = malformed) */
 
 /* ---- normaliser (normalize.py N1..N4) ---- */
-/* *out = HeapAlloc'ed words (free with htl_free). 1 = ok. */
+/* *out = HeapAlloc'ed words (free with htl_free). 1 = ok.
+ * HT 2.0.1: N2 for a fragment shader whose one Location 0 input is Lantern's NVIDIA clip-distance emulation (unnamed float4 read only by
+ * four OpDemoteToHelperInvocation discards at the top of the entry block): that input is named "cldist_attr0" and the game's inputs
+ * fs_in_attr<rank without it>, kept only when htcl_fs (htwet_cldist.h) recognises the named copy; else the names are as before.
+ * HT 2.0.1: the same for the dry-mark VS (HTV_MARK_HASH) in Lantern's NVIDIA VS clip emulation (its one Location 0 output an unnamed float4
+ * without initializer, written only per component with computed values, never read; the game's outputs one Location up): that output
+ * is named "cldist_attr0" and the Location 1 output "out_attr0" (htwet_vmark.c's r2 F5 path), kept only when htcl_vs recognises the
+ * named copy; else the names are as before. */
 int htl_normalize(const uint32_t* code, size_t words, uint64_t hash, uint32_t** out, size_t* out_words);
 void htl_free(uint32_t* p);
 
